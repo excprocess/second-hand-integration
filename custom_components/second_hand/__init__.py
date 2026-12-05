@@ -34,7 +34,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EchoWallClockConfigEntry
     )
     stop_call_ins = None
     if address := entry.data.get(CONF_ADDRESS):
-        from .bluez import BlueZ, BlueZError, open_rfcomm  # Linux only
+        from .bluez import BlueZ, BlueZError, enter_sniff_mode, open_rfcomm  # Linux only
         from .link import BluetoothLink
 
         adapter = entry.data[CONF_ADAPTER]
@@ -48,7 +48,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: EchoWallClockConfigEntry
             bluez.close()
             raise ConfigEntryNotReady(f"Bluetooth isn't ready: {err}") from err
 
-        link = BluetoothLink(lambda: open_rfcomm(address, adapter_address), controller.link_status_changed)
+        link = BluetoothLink(
+            lambda: open_rfcomm(address, adapter_address),
+            controller.link_status_changed,
+            on_idle=lambda: enter_sniff_mode(adapter, address),
+        )
         controller.attach_link(link)
         try:
             stop_call_ins = await bluez.listen_for_call_ins(

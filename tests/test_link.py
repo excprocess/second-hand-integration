@@ -9,7 +9,7 @@ import pytest
 from dbus_fast import DBusError
 
 from custom_components.second_hand import link as link_mod, protocol as p
-from custom_components.second_hand.bluez import PairingAgent, device_path
+from custom_components.second_hand.bluez import PairingAgent, adapter_dev_id, device_path, sniff_mode_packet
 from custom_components.second_hand.link import BluetoothLink, LinkState, LinkStatus
 
 from .fake_clock import FakeClock, discover_response
@@ -144,3 +144,43 @@ def test_pairing_agent_only_accepts_the_clock() -> None:
     pin = getattr(PairingAgent.RequestPinCode, "__wrapped__", PairingAgent.RequestPinCode)
     with pytest.raises(DBusError):
         pin(agent, clock)
+
+
+def test_sniff_mode_packet_and_adapter_dev_id() -> None:
+    assert sniff_mode_packet(256) == bytes.fromhex("01 03 08 0a 00 01 20 03 90 01 04 00 01 00")
+    assert adapter_dev_id("/org/bluez/hci0") == 0
+    assert adapter_dev_id("/org/bluez/hci1") == 1
+    assert adapter_dev_id("unexpected") == 0
+
+
+async def test_idle_callback_debounces_and_cancels_on_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(link_mod, "IDLE_SNIFF_DELAY", 0.05)
+    idle_calls = 0
+
+    def on_idle() -> None:
+        nonlocal idle_calls
+        idle_calls += 1
+
+    clock = FakeClock()
+    ev = Events()
+    link = BluetoothLink(clock.open, ev.status, on_idle=on_idle)
+    link.start(ev.up, ev.down)
+    await until(lambda: ev.log == ["up"])
+
+    # Fires once after connect + idle delay.
+    await until(lambda: idle_calls == 1)
+
+    # Burst of sends debounces and triggers on_idle once after the burst.
+    link.send(p.time_info("2026-10-14T12:00:00-04:00"))
+    await asyncio.sleep(0.02)
+    link.send(p.clear_indicator())
+    await asyncio.sleep(0.02)
+    assert idle_calls == 1
+    await until(lambda: idle_calls == 2)
+
+    # Disconnect cancels any pending idle callback.
+    link.send(p.clear_indicator())
+    await asyncio.sleep(0.01)
+    await link.async_stop()
+    await asyncio.sleep(0.08)
+    assert idle_calls == 2

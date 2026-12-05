@@ -42,6 +42,17 @@ PROFILE_PATH = "/io/github/second_hand/spp"
 CALL_IN_HOLD = 30.0
 """How long to keep a call-in's socket open while the link connects out (the clock waits about a minute)."""
 
+HCIGETCONNINFO = 0x800448D5
+ACL_LINK = 1
+HCI_COMMAND_PKT = 0x01
+HCI_OP_SNIFF_MODE = 0x0803  # OGF=0x02, OCF=0x0003
+SNIFF_MAX_INTERVAL = 0x0320  # 500 ms (in 0.625 ms slots)
+SNIFF_MIN_INTERVAL = 0x0190  # 250 ms
+SNIFF_ATTEMPT = 0x0004
+SNIFF_TIMEOUT = 0x0001
+
+_sniff_warned = False
+
 
 class BlueZError(Exception):
     """A BlueZ call failed, or BlueZ isn't reachable."""
@@ -95,6 +106,77 @@ async def open_rfcomm(address: str, adapter_address: str | None = None) -> Rfcom
         sock.close()
         raise
     return RfcommConnection(sock)
+
+
+def adapter_dev_id(adapter: str) -> int:
+    """BlueZ adapter path (e.g. '/org/bluez/hci0') -> HCI device index."""
+    tail = adapter.rsplit("/", 1)[-1]
+    if tail.startswith("hci") and tail[3:].isdigit():
+        return int(tail[3:])
+    return 0
+
+
+def sniff_mode_packet(
+    handle: int,
+    max_interval: int = SNIFF_MAX_INTERVAL,
+    min_interval: int = SNIFF_MIN_INTERVAL,
+    attempt: int = SNIFF_ATTEMPT,
+    timeout: int = SNIFF_TIMEOUT,
+) -> bytes:
+    """Build an HCI_Sniff_Mode command packet for an ACL connection handle."""
+    return struct.pack(
+        "<BHBHHHHH",
+        HCI_COMMAND_PKT,
+        HCI_OP_SNIFF_MODE,
+        10,
+        handle,
+        max_interval,
+        min_interval,
+        attempt,
+        timeout,
+    )
+
+
+def enter_sniff_mode(adapter: str, address: str) -> bool:
+    """Put the ACL link to `address` into Bluetooth Sniff Mode to save battery."""
+    global _sniff_warned
+    if not hasattr(socket, "AF_BLUETOOTH") or not hasattr(socket, "BTPROTO_HCI"):
+        return False
+    import fcntl
+
+    try:
+        bdaddr = bytes(reversed(bytes.fromhex(address.replace(":", ""))))
+        if len(bdaddr) != 6:
+            raise ValueError(f"invalid Bluetooth address: {address}")
+    except ValueError as err:
+        _LOGGER.debug("Skipping Sniff Mode for %s: %s", address, err)
+        return False
+
+    sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)  # type: ignore[attr-defined]
+    try:
+        sock.bind((adapter_dev_id(adapter),))
+        buf = bytearray(24)
+        buf[0:6] = bdaddr
+        buf[6] = ACL_LINK
+        fcntl.ioctl(sock.fileno(), HCIGETCONNINFO, buf, True)
+        handle = struct.unpack_from("<H", buf, 8)[0]
+        sock.send(sniff_mode_packet(handle))
+        _LOGGER.debug("Requested Bluetooth Sniff Mode for %s (handle %d)", address, handle)
+        return True
+    except PermissionError:
+        if not _sniff_warned:
+            _sniff_warned = True
+            _LOGGER.warning(
+                "Cannot enable Bluetooth Sniff Mode for %s: permission denied. "
+                "Add CAP_NET_ADMIN and CAP_NET_RAW capabilities in Docker to save clock battery",
+                address,
+            )
+        return False
+    except OSError as err:
+        _LOGGER.debug("Bluetooth Sniff Mode request failed for %s: %s", address, err)
+        return False
+    finally:
+        sock.close()
 
 
 # ---------------------------------------------------------------- D-Bus objects we export

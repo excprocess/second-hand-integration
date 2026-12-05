@@ -25,6 +25,7 @@ _LOGGER = logging.getLogger(__name__)
 BACKOFF = (5, 10, 20, 40, 60)
 CONNECT_TIMEOUT = 45.0
 HANDSHAKE_TIMEOUT = 10.0
+IDLE_SNIFF_DELAY = 5.0
 
 
 class Connection(Protocol):
@@ -62,14 +63,21 @@ class ClockLinkError(Exception):
 class BluetoothLink:
     """Implements controller.ClockLink on top of an Opener."""
 
-    def __init__(self, opener: Opener, on_status: Callable[[LinkStatus], None] | None = None) -> None:
+    def __init__(
+        self,
+        opener: Opener,
+        on_status: Callable[[LinkStatus], None] | None = None,
+        on_idle: Callable[[], None] | None = None,
+    ) -> None:
         self._opener = opener
         self._on_status = on_status
+        self._on_idle = on_idle
         self.status = LinkStatus()
         self._task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._wake = asyncio.Event()
         self._ready = False
+        self._idle_handle: asyncio.TimerHandle | None = None
         self._on_up: Callable[[], None] = lambda: None
         self._on_down: Callable[[], None] = lambda: None
 
@@ -130,12 +138,14 @@ class BluetoothLink:
         writer = asyncio.create_task(self._writer(conn))
         try:
             self._on_up()
+            self._schedule_idle()
             done, _ = await asyncio.wait({reader, writer}, return_when=asyncio.FIRST_COMPLETED)
             reason = next(iter(done)).result()
         except OSError as err:
             reason = _reason(err)
         finally:
             self._ready = False
+            self._cancel_idle()
             for task in (reader, writer):
                 task.cancel()
             for task in (reader, writer):
@@ -160,8 +170,24 @@ class BluetoothLink:
             while True:
                 payload = await self._queue.get()
                 await conn.write(self._framer.frame(payload))
+                self._schedule_idle()
         except OSError as err:
             return _reason(err)
+
+    def _schedule_idle(self) -> None:
+        self._cancel_idle()
+        if self._on_idle is not None and self._ready:
+            self._idle_handle = asyncio.get_running_loop().call_later(IDLE_SNIFF_DELAY, self._fire_idle)
+
+    def _cancel_idle(self) -> None:
+        if self._idle_handle is not None:
+            self._idle_handle.cancel()
+            self._idle_handle = None
+
+    def _fire_idle(self) -> None:
+        self._idle_handle = None
+        if self._ready and self._on_idle is not None:
+            self._on_idle()
 
     async def _pause(self, failures: int, reason: str) -> None:
         delay = BACKOFF[min(failures, len(BACKOFF)) - 1]
